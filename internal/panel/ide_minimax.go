@@ -19,7 +19,11 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 )
 
-// minimaxAccounts 返回号池账号与实时状态（签到/积分）。
+// minimaxAccounts 返回号池账号与实时状态（签到/积分 + 反代运行态）。
+//
+// 反代运行态（cooling/in_flight/tripped/model_blocks）来自 minimax.Pool，
+// 让面板能直接看出「哪个号在冷却、为什么、什么时候解冻」——这是号池从
+// 单账号升级后必须暴露的观测面，否则出问题只能翻日志。
 func (p *Panel) minimaxAccounts(w http.ResponseWriter, r *http.Request) {
 	st, err := minimax.StatusOfAccounts(r.Context(), p.minimaxClient)
 	if err != nil {
@@ -30,9 +34,46 @@ func (p *Panel) minimaxAccounts(w http.ResponseWriter, r *http.Request) {
 	if cred, err := minimax.LoadCredentials(); err == nil {
 		current = minimax.Fingerprint(cred.AccessToken)
 	}
+
+	// 反代运行态：按账号 id 合并进签到状态，前端一次请求即可拿全。
+	runtime := map[string]minimax.Snapshot{}
+	var poolStats any
+	if p.minimaxPool != nil {
+		for _, sn := range p.minimaxPool.Snapshots() {
+			runtime[sn.ID] = sn
+		}
+		poolStats = p.minimaxPool.Stats()
+	}
+
+	// 把运行态附加到每个账号上（键名加 runtime_ 前缀，避免与签到字段冲突）。
+	enriched := make([]map[string]any, 0, len(st))
+	for _, a := range st {
+		row := map[string]any{"account": a}
+		if sn, ok := runtime[a.ID]; ok {
+			row["runtime_cooling"] = sn.Cooling
+			row["runtime_cool_kind"] = sn.CoolKind
+			row["runtime_cool_reason"] = sn.CoolReason
+			row["runtime_in_flight"] = sn.InFlight
+			row["runtime_tripped"] = sn.Tripped
+			row["runtime_failures"] = sn.Failures
+			row["runtime_last_err"] = sn.LastErr
+			row["runtime_success"] = sn.SuccessCount
+			row["runtime_fail"] = sn.FailCount
+			row["runtime_model_blocks"] = sn.ModelBlocks
+			// 凭证彻底失效（需重新登录）：与普通冷却分开暴露，
+			// 否则用户会以为"等一会儿就好"，实际永远等不到。
+			row["runtime_cred_dead"] = sn.CredDead
+			row["runtime_cred_dead_reason"] = sn.CredDeadWhy
+		}
+		enriched = append(enriched, row)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"accounts":   st,
+		"rows":       enriched,
+		"runtime":    runtime,
+		"pool_stats": poolStats,
 		"current_id": current,
 		"pool_path":  minimax.PoolPath(),
 		"has_client": current != "",

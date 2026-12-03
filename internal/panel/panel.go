@@ -117,10 +117,16 @@ type Panel struct {
 
 	// MiniMax Code 模型通道（minimax: 前缀）。nil = 未启用。
 	minimaxClient *minimax.Client
+	// minimaxPool MiniMax 多账号号池（可选；nil = 单账号模式）。
+	// 面板用它展示每个号的反代运行态（冷却/在途/熔断/模型级冷却）。
+	minimaxPool *minimax.Pool
 }
 
 // SetMinimax 注入 MiniMax Code 通道（供面板模型页展示其模型目录）。
 func (p *Panel) SetMinimax(c *minimax.Client) { p.minimaxClient = c }
+
+// SetMinimaxPool 注入多账号号池（面板展示反代运行态用）。
+func (p *Panel) SetMinimaxPool(pool *minimax.Pool) { p.minimaxPool = pool }
 
 // SetTraeChat 注入 Trae 模型通道（供面板展示/诊断）。
 func (p *Panel) SetTraeChat(pool *traechat.Pool, cat *traechat.CatalogCache) {

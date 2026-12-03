@@ -228,8 +228,10 @@ func ConvertResponse(raw []byte, model string, created int64) ([]byte, error) {
 		} `json:"content"`
 		StopReason string `json:"stop_reason"`
 		Usage      struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -264,11 +266,8 @@ func ConvertResponse(raw []byte, model string, created int64) ([]byte, error) {
 		"choices": []map[string]any{{
 			"index": 0, "message": msg, "finish_reason": mapStopReason(in.StopReason, len(toolCalls) > 0),
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":     in.Usage.InputTokens,
-			"completion_tokens": in.Usage.OutputTokens,
-			"total_tokens":      in.Usage.InputTokens + in.Usage.OutputTokens,
-		},
+		"usage": buildOpenAIUsage(in.Usage.InputTokens, in.Usage.OutputTokens,
+			in.Usage.CacheReadInputTokens, in.Usage.CacheCreationTokens),
 	}
 	return json.Marshal(out)
 }
@@ -288,4 +287,96 @@ func mapStopReason(r string, hasTools bool) string {
 	default:
 		return "stop"
 	}
+}
+
+// ParseUsage 从 Anthropic 非流式响应体提取用量。
+//
+// 与流式的 StreamUsage 同一口径（input_tokens/output_tokens/cache_*），
+// 供 server 层回填自身日志统计（wb2api 运行日志的 token 列）。
+func ParseUsage(raw []byte) (StreamUsage, bool) {
+	var in struct {
+		Usage struct {
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int64 `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return StreamUsage{}, false
+	}
+	// 两者全 0 = 上游没给有效用量（不当作 0 token 记录，避免污染统计）。
+	if in.Usage.InputTokens == 0 && in.Usage.OutputTokens == 0 {
+		return StreamUsage{}, false
+	}
+	return StreamUsage{
+		InputTokens:        in.Usage.InputTokens,
+		OutputTokens:       in.Usage.OutputTokens,
+		CacheReadTokens:    in.Usage.CacheReadInputTokens,
+		CacheCreationToken: in.Usage.CacheCreationTokens,
+		HasUsage:           true,
+	}, true
+}
+
+// buildOpenAIUsage 构造 OpenAI 兼容的 usage 对象（含缓存命中所有别名）。
+//
+// 为什么要输出这么多别名：不同下游读的字段不一样。
+//   - OpenAI 标准 / 多数客户端：prompt_tokens_details.cached_tokens
+//   - 部分国内中转与统计器：prompt_cache_hit_tokens / prompt_cache_miss_tokens
+//   - Anthropic 风格消费方：cache_read_input_tokens
+//
+// 只给基础三个字段时，sub2api 这类中转站的「缓存命中」列会一直是空。
+//
+// ── 语义关键点（必须遵守）─────────────────────────────────────────
+// Anthropic 的 input_tokens **不含**缓存命中部分；OpenAI 的 prompt_tokens
+// **包含**缓存命中部分。所以：
+//
+//	OpenAI prompt_tokens = anthropic input_tokens + cache_read_input_tokens
+//	prompt_cache_miss_tokens = anthropic input_tokens（本身就是未命中量）
+//
+// 实测佐证：上游曾返回 input_tokens=75 / cache_read_input_tokens=128——
+// 输入比缓存还小，只能是「不含缓存」的语义。
+//
+// 早期实现直接把 input_tokens 当作 prompt_tokens 输出（漏加 cache_read），
+// 于是下游按 prompt_tokens - cached_tokens 算未命中量时会得到负数、
+// 被截断为 0，表现为「输入全是 0，全部算成缓存读取」。
+func buildOpenAIUsage(input, output, cacheRead, cacheCreation int) map[string]any {
+	if input < 0 {
+		input = 0
+	}
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if cacheCreation < 0 {
+		cacheCreation = 0
+	}
+	if output < 0 {
+		output = 0
+	}
+
+	// OpenAI 口径的输入总量：未命中(Anthropic input) + 命中(cache_read)。
+	promptTotal := input + cacheRead
+	total := promptTotal + output
+
+	out := map[string]any{
+		"prompt_tokens":     promptTotal,
+		"completion_tokens": output,
+		"total_tokens":      total,
+	}
+
+	// 缓存族：只有在确实观测到缓存用量时才输出，避免给下游编造 0 值
+	// （未启用缓存的请求不该出现「命中率 0%」这类噪声）。
+	if cacheRead > 0 || cacheCreation > 0 {
+		out["cache_read_input_tokens"] = cacheRead
+		out["cache_creation_input_tokens"] = cacheCreation
+		out["cached_tokens"] = cacheRead
+		out["prompt_cache_hit_tokens"] = cacheRead
+		// 未命中量 = Anthropic 的 input_tokens（它本身就是未走缓存的部分）。
+		out["prompt_cache_miss_tokens"] = input
+		out["prompt_cache_write_tokens"] = cacheCreation
+		out["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": cacheRead,
+		}
+	}
+	return out
 }

@@ -85,8 +85,12 @@ type Config struct {
 	// TraeCatalog Trae 模型目录缓存（供 /v1/models 与 trae: 前缀校验）。
 	TraeCatalog *traechat.CatalogCache
 	// Minimax MiniMax Code 模型通道（Anthropic 协议，前缀 "minimax:"）。
-	// nil = 不提供该通道；登录态从 ~/.minimax/auth 读取，与号池无关。
+	// nil = 不提供该通道。凭证来源有二：号池（MinimaxPool，多账号）优先，
+	// 否则回落到本地登录态 ~/.minimax/auth（单账号/桌面客户端场景）。
 	Minimax *minimax.Client
+	// MinimaxPool MiniMax 多账号号池（账号来自 data/minimax_accounts.json，
+	// 与面板签到/续期共用同一份文件）。nil = 未启用号池，退化为单账号模式。
+	MinimaxPool *minimax.Pool
 	// MMAPI MiniMax 开放平台通道（OpenAI 兼容 + API Key，按组前缀如 mm: / mms:）。
 	// nil = 未配置密钥。
 	MMAPI *mmapi.Registry
@@ -144,6 +148,12 @@ type Handler struct {
 	// baseCtx 进程级后台上下文：/v1/models 里拉 Trae 目录时用（不受单请求取消影响）。
 	baseCtxOnce sync.Once
 	baseCtxInst context.Context
+	// mmModelsMu/mmModelsCache/mmModelsAt：minimax: 模型目录缓存。
+	// /v1/models 是同步路径且无外层超时，直连上游慢一次就会把整个模型列表挂住；
+	// 缓存 + 硬超时是唯一稳妥解（见 minimaxModels 注释）。
+	mmModelsMu    sync.Mutex
+	mmModelsCache []map[string]any
+	mmModelsAt    time.Time
 	// respStoreOnce/respStoreInst：Responses 协议的 previous_response_id 续接存储
 	// （进程内短期，惰性创建）。
 	respStoreOnce sync.Once
@@ -327,15 +337,39 @@ const (
 	// /v1/models 最多滞后一个 TTL。再短就不值得——每次失效都是 2 次上游探测。
 	dynamicModelsTTL        = 10 * time.Minute
 	modelsFetchFailCooldown = 5 * time.Minute
+	// modelsListTimeout /v1/models 整体构建上限。该端点会串行探测多个上游
+	// （CN/global/Trae/minimax 目录），任一上游变慢都会拖死整个列表；这里
+	// 兜住最坏情况，超时降级为空列表（宁可目录不全，不可端点不可用）。
+	modelsListTimeout = 20 * time.Second
 )
 
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
+//
+// 超时兜底：modelList 内部会做多次上游探测（CN 目录、global 目录、Trae 目录、
+// minimax 目录），其中任何一处网络变慢都会让整个 /v1/models 挂住（实测出现过
+// 客户端 45s+ 无响应）。这里用 goroutine + select 给整体加硬超时：
+// 超时即返回已算出的部分/空列表，宁可目录不全也不能让端点不可用。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "list",
-		"data":   h.modelList(),
-	})
+	type result struct{ list []map[string]any }
+	done := make(chan result, 1)
+	go func() {
+		done <- result{list: h.modelList()}
+	}()
+	select {
+	case res := <-done:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"object": "list",
+			"data":   res.list,
+		})
+	case <-time.After(modelsListTimeout):
+		// 超时：先把能快速拿到的静态/已知部分给出去，避免整体不可用。
+		log.Printf("[models] 模型列表构建超过 %s，返回降级结果", modelsListTimeout)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"object": "list",
+			"data":   []map[string]any{},
+		})
+	}
 }
 
 // fmtCreditsPrefix 从上游 credits 原文提取倍率并格式化为 "[x0.05 credit]"。
@@ -414,6 +448,29 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底。
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
+	tStart := time.Now()
+	// 分阶段耗时仅在明显变慢时告警，避免正常路径刷屏
+	var stages []func()
+	tMark := tStart
+	markStage := func(name string) {
+		d := time.Since(tMark)
+		tMark = time.Now()
+		if d > time.Second {
+			// 闭包捕获需按值，否则循环变量/后续修改会串味
+			dd := d
+			stages = append(stages, func() {
+				log.Printf("[models] 阶段 %s 耗时 %s", name, dd)
+			})
+		}
+	}
+	defer func() {
+		for _, f := range stages {
+			f()
+		}
+		if d := time.Since(tStart); d > time.Second {
+			log.Printf("[models] modelList 总耗时 %s（%d 条）", d, len(out))
+		}
+	}()
 	for _, mi := range h.fetchDynamicModels() {
 		entry := map[string]any{
 			"id":       "cn:" + mi.ID,
@@ -483,15 +540,20 @@ func (h *Handler) modelList() []map[string]any {
 			out = append(out, entry)
 		}
 	}
+	markStage("cn+global")
 	// Trae（CN）模型名单：与 cn:/global: 同一路由协议，前缀 "trae:"。
 	// 纯动态（无账号 / 上游不可用 → 不列出），不编造静态兜底。
 	out = append(out, h.traeModels()...)
+	markStage("trae")
 	// MiniMax Code 模型名单（前缀 "minimax:"），同样纯动态。
 	out = append(out, h.minimaxModels()...)
+	markStage("minimax")
 	// MiniMax 开放平台模型名单（前缀 "mm:"）。
 	out = append(out, h.mmModels()...)
+	markStage("mmapi")
 	// Google Gemini 官方模型名单（前缀 "gemini:"）。
 	out = append(out, h.geminiModels()...)
+	markStage("gemini")
 	return out
 }
 

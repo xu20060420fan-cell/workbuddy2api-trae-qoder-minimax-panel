@@ -48,7 +48,7 @@ type responsesStream struct {
 	rsIdx   int // reasoning 物品的 output_index；-1 = 尚未出现
 	toolIdx map[int]int
 
-	usage  map[string]any
+	usage        map[string]any
 	finishReason string
 
 	completed bool
@@ -100,7 +100,7 @@ func (s *responsesStream) responseObject(status string) map[string]any {
 		"model":                s.mod,
 		"output":               output,
 		"error":                nil,
-		"incomplete_details":    nil,
+		"incomplete_details":   nil,
 		"instructions":         nil,
 		"max_output_tokens":    nil,
 		"metadata":             map[string]any{},
@@ -177,10 +177,23 @@ func (s *responsesStream) itemObject(it *respItem, status string) map[string]any
 }
 
 // usageObject 把 chat 的 usage 转成 Responses 形态。
+//
+// 复用 chatUsageToResponses（非流式同一份逻辑），而不是在这里另写一份：
+// 早期这里把 input_tokens_details.cached_tokens 硬编码成 0，导致**流式**
+// Responses 响应永远报告「零缓存命中」。sub2api 等中转站正是走
+// /v1/responses + stream:true 调用本网关，于是它们记录的 cache_read_tokens
+// 恒为 0——非流式修好也没用，因为客户端根本走流式。
 func (s *responsesStream) usageObject() map[string]any {
 	if s.usage == nil {
 		return nil
 	}
+	if u := chatUsageToResponses(map[string]any{"usage": s.usage}); u != nil {
+		// 流式分支不输出 output_tokens_details（与非流式字段集对齐时保留亦可，
+		// 但 Responses 事件里该字段可省略，这里按需保留以兼容既有消费方）。
+		delete(u, "output_tokens_details")
+		return u
+	}
+	// 兜底：usage 存在但字段异常时，按最基本信息输出（不编造缓存值）。
 	in := numberOf(s.usage["prompt_tokens"])
 	out := numberOf(s.usage["completion_tokens"])
 	total := numberOf(s.usage["total_tokens"])

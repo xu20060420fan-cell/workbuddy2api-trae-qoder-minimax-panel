@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/server"
 )
@@ -16,9 +17,17 @@ import (
 //
 // 返回列表可能对快过期账号重复同一 UID，作为虚拟实例权重；会话哈希分配无需感知
 // 权重细节，已有绑定的快路径仍直接返回原账号，不做迁移。
-func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
+//
+// minimax 域是**独立号池**（账号不是 auth.Auth，ID 形如 u5840xxxx）：
+// 必须在这里分流，否则 session.Router 会拿 WorkBuddy 号池的 UID 列表去校验
+// minimax 的绑定——永远校验不通过，于是每次请求都重新选号，粘性形同虚设，
+// 上游 prompt 缓存被彻底打散（表现为「日志一直在轮号」）。
+func realmAwareAvailableForModel(p *pool.Pool, mmPool *minimax.Pool) func(model string) []string {
 	return func(model string) []string {
 		realm, bare := server.ResolveModel(model)
+		if realm == "minimax" && mmPool != nil {
+			return mmPool.AvailableIDs(bare)
+		}
 		return p.WeightedAvailableUIDsForModelRealm(bare, realm)
 	}
 }

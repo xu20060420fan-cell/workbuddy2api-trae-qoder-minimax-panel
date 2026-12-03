@@ -40,21 +40,21 @@ import (
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
 //
 // 1.15.8-panel：把 Qoder「额度归属」的结论改成**只说有证据的话** ——
-//  1) 面板上「策略：服务端判定同人」是**默认值**，不是实测结论：旧实现对
+//  1. 面板上「策略：服务端判定同人」是**默认值**，不是实测结论：旧实现对
 //     claimed/already/claimable 一律回 shared_person，于是每个号都挂着这句。
 //     但 2026-11-04 实测：服务端**从没判过**这两个号同人 —— 两号看到同一条
 //     campaign，grantId / claimedAt 各不相同，各自 +100（额度余额也各自独立：
 //     1700 / 900）。现在只有拿到**本号自己的 grantId** 才叫 isolated，只有服务端
 //     明确回 SAME_PERSON_ALREADY_CLAIMED（或额度归属另有其人）才叫 shared_person，
 //     其余一律 unknown（归属未核实）—— 不再拿没证据的结论当事实说。
-//  2) POST 侧补上「already」的**只读归属探测**（GET .../campaigns/{cid}/reward）：
+//  2. POST 侧补上「already」的**只读归属探测**（GET .../campaigns/{cid}/reward）：
 //     上游对同一人组的所有号返回同一条已领活动，「already」不等于「本号领过」。
 //     不问就会出现「同一个号两个说法」（POST 说未核实、扫描说独立）和「+100 虚记」。
-//  3) 面板文案同步：不再笼统说「服务端按人发，同一人一天只有一份」—— 那只在
+//  3. 面板文案同步：不再笼统说「服务端按人发，同一人一天只有一份」—— 那只在
 //     服务端判同人时成立。
 //
 // 1.15.7-panel：修用户实测报出的两个真问题 ——
-//  1) 华为云登录窗口「我登录了但还提示未登录、提取不到」：根因是登录判定
+//  1. 华为云登录窗口「我登录了但还提示未登录、提取不到」：根因是登录判定
 //     **只看页面文案**。实测现场：浏览器里已有完整登录凭据（domain_tag /
 //     user_tag / hwid_cas_sid / SSOTGC），authui 的 /authui/isLogin 也回
 //     success，但扫码后的 CAS ticket 回跳（302 → redirect_url）失败，页面
@@ -65,7 +65,7 @@ import (
 //     ③ 授权成功但没回跳时，面板**代为跳转** redirect_url 并复验会话；
 //     ④ 二维码失效时明确提示「点刷新重新出码」（实测扫的是过期码，
 //     服务端 status 一直是 new，从未扫成功）。
-//  2) Qoder 面板「两个号都显示 +100 / 上下重复」：
+//  2. Qoder 面板「两个号都显示 +100 / 上下重复」：
 //     ① 虚记 —— 服务端按**人**发额度，后打的号回 already 但拿到的是**同一个
 //     campaign 实例**，那 100 积分只进了先打那个号的账。旧实现 already 也记
 //     credits=100，两个号相加凭空多出 100。现在按 campaign 实例回填归属，
@@ -74,15 +74,15 @@ import (
 //     一遍。现在该块只画汇总（分桶计数 / 实际入账 / 额度组 / 本轮顺序）。
 //
 // 1.15.6-panel：修三个实测出来的真问题 ——
-//  1) 华为云 CodeArts 续期被**陈旧结论永久锁死**：renew_result=needs_login 是
+//  1. 华为云 CodeArts 续期被**陈旧结论永久锁死**：renew_result=needs_login 是
 //     「上一次尝试的结论」却被当成账号的固有属性，于是用户明明重新登录成功了，
 //     面板还是显示"只能重新登录"，手动「立即续期」386ms 就甩一句 needs_login
 //     （什么都没做）。现在：重新登录后旧结论作废；force 会真的发起一次尝试；
 //     判定结论不再伪装成"刚刚试过"（不再写 RenewAttemptAt）。
-//  2) Qoder 每日活动**不是 10:00 准时下发**，但"上游还没下发"这一状态此前
+//  2. Qoder 每日活动**不是 10:00 准时下发**，但"上游还没下发"这一状态此前
 //     **完全静默**（日志里一条都没有），用户只能得出"签不了"的结论。
 //     现在 pending 也要留痕，并把重试节奏在活动窗口内加密到 5 分钟。
-//  3) 面板进页"加载很久"：首屏三条渲染链各自独立请求同一批慢接口，
+//  3. 面板进页"加载很久"：首屏三条渲染链各自独立请求同一批慢接口，
 //     qoder/usage 被并发打 4 次、workbuddy/usage 3 次，最慢的 checkin-status
 //     2.6s 卡住首屏。现在前端合并在途请求，服务端加 15s 短 TTL 缓存。
 //
@@ -158,10 +158,30 @@ func Run() {
 		}
 	}
 
-	// MiniMax Code 通道（minimax: 前缀）：登录态来自客户端 ~/.minimax/auth，
-	// 与号池无关；handler 与面板共用同一个客户端（模型目录缓存也共用）。
+	// MiniMax Code 通道（minimax: 前缀）：凭证优先取自号池（多账号，与面板
+	// 签到/续期共用 data/minimax_accounts.json），号池为空时回落到本地登录态
+	// ~/.minimax/auth（桌面客户端场景）。handler 与面板共用同一个客户端。
 	// 放在最前面声明：面板在 handler 之前就要注入它。
 	mmClient := minimax.New()
+	mmPool := minimax.NewPool(minimax.PoolOptions{
+		MaxPerAccount:   cfg.Minimax.Pool.MaxPerAccount,
+		CooldownAuth:    durOr(cfg.Minimax.Pool.CooldownAuth, 0),
+		CooldownLimit:   durOr(cfg.Minimax.Pool.CooldownLimit, 0),
+		BreakerLimit:    cfg.Minimax.Pool.BreakerLimit,
+		BreakerCooldown: durOr(cfg.Minimax.Pool.BreakerCooldown, 0),
+		PreferExpiring:  true,
+	})
+	if n := mmPool.Count(); n > 0 {
+		st := mmPool.Stats()
+		log.Printf("MiniMax 号池已启用：%d 个账号（可用 %d，单账号并发上限 %d）",
+			n, st.Ready, st.MaxPer)
+		// 号池非空时把默认区域切到账号实际所在区，避免「global 号打 CN 端点 401」。
+		if mmPool.ForRegion(minimax.RegionGlobal) > mmPool.ForRegion(minimax.RegionCN) {
+			mmClient = mmClient.ForRegion(minimax.RegionGlobal)
+		}
+	} else {
+		log.Printf("MiniMax 号池为空（data/minimax_accounts.json 无账号），回落到本地登录态 ~/.minimax/auth")
+	}
 
 	// MiniMax 开放平台（API Key）：密钥文件与 state 同目录，缺省 data/minimax_api_keys.json。
 	mmAPI, mmErr := mmapi.Load(stateSibling(cfg.StateFile, "minimax_api_keys.json"))
@@ -225,7 +245,7 @@ func Run() {
 			Available:  p.AvailableUIDs,
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
-			AvailableForModel: realmAwareAvailableForModel(p),
+			AvailableForModel: realmAwareAvailableForModel(p, mmPool),
 		})
 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
 		sessRouter.StartGC()
@@ -404,6 +424,8 @@ func Run() {
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 	// 面板模型页也要能看到 minimax: 模型（与 /v1/models 同源）。
 	pn.SetMinimax(mmClient)
+	// 面板「MiniMax 签到」页展示每个号的反代运行态（冷却/在途/熔断）。
+	pn.SetMinimaxPool(mmPool)
 
 	h := server.NewHandler(server.Config{
 		Pool:         p,
@@ -425,10 +447,11 @@ func Run() {
 		// handler 侧第三道闸（global realm）：false（显式逃生门）时不列 global: 模型名。
 		GlobalEnabled: cfg.Global.Enabled,
 		// MiniMax Code 模型通道（minimax: 前缀）。
-		// 登录态来自客户端 ~/.minimax/auth（每 30s 重读，客户端续期后自动跟进）。
-		Minimax: mmClient,
-		MMAPI:   mmAPI,
-		Gemini:  gemAPI,
+		// 凭证优先号池（多账号轮询/粘性/冷却），空则回落 ~/.minimax/auth。
+		Minimax:     mmClient,
+		MinimaxPool: mmPool,
+		MMAPI:       mmAPI,
+		Gemini:      gemAPI,
 	})
 
 	// Trae 模型通道（trae: 前缀）：与签到共用 checkin_accounts.json，
