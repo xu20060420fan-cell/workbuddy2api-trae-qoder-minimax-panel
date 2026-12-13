@@ -13,6 +13,7 @@
 //   - 请求：input/instructions/tools 形态差异 → chat 的 messages/tools；
 //   - 响应：chat 的 choices[].message → Responses 的 output[] 物品数组；
 //   - 流式：chat 的 SSE chunk → Responses 的具名事件（response.*）。
+//
 // 凡是协议里没有对应物的字段（如 previous_response_id 对应的上游无状态），
 // 用进程内短期存储补齐，让多轮续接可用。
 package server
@@ -505,8 +506,8 @@ func chatResponseToResponses(chat map[string]any, model string) map[string]any {
 				// 思维链作为独立的 reasoning 物品（Responses 的原生形态）。
 				if rc, _ := msg["reasoning_content"].(string); rc != "" {
 					output = append(output, map[string]any{
-						"type":   "reasoning",
-						"id":     "rs_" + session.NewMessageID(),
+						"type": "reasoning",
+						"id":   "rs_" + session.NewMessageID(),
 						"summary": []any{map[string]any{
 							"type": "summary_text",
 							"text": rc,
@@ -564,7 +565,7 @@ func chatResponseToResponses(chat map[string]any, model string) map[string]any {
 		"output":               output,
 		"output_text":          text,
 		"error":                nil,
-		"incomplete_details":    nil,
+		"incomplete_details":   nil,
 		"instructions":         nil,
 		"max_output_tokens":    nil,
 		"metadata":             map[string]any{},
@@ -612,7 +613,17 @@ func chatUsageToResponses(chat map[string]any) map[string]any {
 			"reasoning_tokens": 0,
 		},
 	}
-	if hit, ok := upstream.UsageCacheHitTokens(u); ok {
+	if hit, ok := upstream.UsageCacheHitTokens(u); ok && hit > 0 {
+		// OpenAI Responses 语义：input_tokens **包含**缓存命中部分。
+		// chat 侧（buildOpenAIUsage）已按此口径构造 prompt_tokens，
+		// 正常情况下面无需再加。这里保留 max() 兜底：万一上游/适配层
+		// 给出「cached > input」的矛盾组合（Anthropic 风格未换算时会出现），
+		// 至少保证不把矛盾数据抛给下游——那会让中转站判定 usage 不可信。
+		if in < int64(hit) {
+			in = int64(hit)
+			res["input_tokens"] = in
+			res["total_tokens"] = in + out
+		}
 		res["input_tokens_details"] = map[string]any{"cached_tokens": hit}
 	}
 	return res

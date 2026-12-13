@@ -171,7 +171,7 @@ func (p *Pool) Status() []AccountStatus {
 		as := AccountStatus{
 			Name: s.Name, UserID: s.UserID,
 			InFlight: s.inFlight, MaxInFlight: p.maxPer(),
-			Cooling: time.Now().Before(s.cooldownUntil),
+			Cooling:   time.Now().Before(s.cooldownUntil),
 			LastError: s.lastErr, Failures: s.failures,
 		}
 		if as.Cooling {
@@ -329,10 +329,10 @@ type CatalogCache struct {
 	pool *Pool
 	ttl  time.Duration
 
-	mu       sync.Mutex
-	models   []ModelInfo
-	fetched  time.Time
-	lastErr  string
+	mu      sync.Mutex
+	models  []ModelInfo
+	fetched time.Time
+	lastErr string
 }
 
 // NewCatalogCache 构造缓存；ttl<=0 时缺省 30min。
@@ -356,6 +356,16 @@ func (c *CatalogCache) Models(ctx context.Context) ([]ModelInfo, error) {
 		return out, nil
 	}
 	c.mu.Unlock()
+
+	// 号池为空时直接失败，不进重试循环。
+	//
+	// 为什么必须短路：Pool.Acquire 在没有账号时会一直轮询等待直到 ctx 结束
+	// （见 Acquire 的 waitInterval 循环）。而 /v1/models 是同步端点、调用方
+	// 通常给的是较长的兜底超时 → 表现为「没配 Trae 账号，模型列表却卡 6 秒」。
+	// 空池没有任何成功可能，早退是正确的。
+	if !c.pool.Ready() {
+		return c.stale()
+	}
 
 	attempts := 1
 	c.mu.Lock()

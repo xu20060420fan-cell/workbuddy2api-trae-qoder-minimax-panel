@@ -129,12 +129,12 @@ func LoadCredentials() (Credentials, error) {
 
 // Model 一个可路由模型。
 type Model struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Context  int    `json:"context"`
-	Output   int    `json:"output"`
-	ToolCall bool   `json:"tool_call"`
-	Reasoning bool  `json:"reasoning"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Context   int    `json:"context"`
+	Output    int    `json:"output"`
+	ToolCall  bool   `json:"tool_call"`
+	Reasoning bool   `json:"reasoning"`
 }
 
 // Client MiniMax 通道客户端（并发安全）。
@@ -151,6 +151,10 @@ type Client struct {
 	modelsAt time.Time
 	cred     Credentials
 	credAt   time.Time
+	// token 显式覆盖的 access token（多账号号池选号后写入；空 = 用本地登录态）。
+	// 与 cred 分开存：cred 是「本地客户端登录态」缓存，token 是「本次请求指定账号」，
+	// 两者语义不同，混用会让并发请求互相覆盖凭证。
+	token string
 }
 
 // New 构造客户端（默认国内站，30s 超时由调用方覆盖）。
@@ -171,11 +175,15 @@ func (c *Client) ForRegion(region string) *Client {
 	if NormalizeRegion(c.Region) == r {
 		return c
 	}
-	// 自定义基址（测试服务器 / 自建网关）原样保留，只切区域标记 ——
-	// 否则会把指向本机的端点换成官方域名，请求直接打到线上去了。
+	// 官方基址（CN/GLOBAL 两种）按目标区域重算；自定义基址（测试服务器 /
+	// 自建网关）原样保留 —— 否则会把指向本机的端点换成官方域名。
+	//
+	// 用值比较而非 switch：DefaultBase 与 agentBaseCN 的字面值相同，在 switch
+	// 里会构成重复 case（编译不过）；且必须两个都认，否则 Client.New() 构造的
+	// 默认客户端（BaseURL=DefaultBase）在切 global 时不会被重算，global 账号
+	// 仍打 CN 端点 → 401。
 	base := c.BaseURL
-	switch base {
-	case agentBaseCN, agentBaseGlobal:
+	if base == DefaultBase || base == agentBaseCN || base == agentBaseGlobal {
 		base = AgentBase(r)
 	}
 	return &Client{BaseURL: base, HTTP: c.HTTP, Region: r}
@@ -321,27 +329,86 @@ func parseModels(raw []byte) []Model {
 }
 
 // Do 把已转换好的 Anthropic 请求发出去，返回原始响应。
+//
+// 凭证来源：优先用 Client 显式设置的 accessToken（多账号号池场景，由号池选号后
+// 传入）；未设置时回落到本地登录态（~/.minimax/auth，单账号/桌面客户端场景）。
 func (c *Client) Do(ctx context.Context, body []byte) (*http.Response, error) {
-	cred, err := c.credentials()
-	if err != nil {
-		return nil, err
+	var token string
+	if v := strings.TrimSpace(c.accessToken()); v != "" {
+		token = v
+	} else {
+		cred, err := c.credentials()
+		if err != nil {
+			return nil, err
+		}
+		token = cred.AccessToken
 	}
+	return c.doWithToken(ctx, token, body)
+}
+
+// DoWithToken 用指定 access token 发起对话请求（号池选号路径）。
+//
+// 之所以独立成一个方法：多账号下凭证由号池按请求决定，不能走 Client 的全局缓存，
+// 否则并发请求会互相覆盖。返回的 401/403 由调用方归为「凭证类失败」触发退避。
+func (c *Client) DoWithToken(ctx context.Context, token string, body []byte) (*http.Response, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("minimax access_token 为空")
+	}
+	return c.doWithToken(ctx, token, body)
+}
+
+// doWithToken 携带指定 token 的底层发送逻辑。
+func (c *Client) doWithToken(ctx context.Context, token string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+llmPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("anthropic-version", "2023-06-01")
+	return c.HTTP.Do(req)
+}
+
+// ModelsWithToken 用指定 token 拉模型目录（号池/面板诊断用）。
+func (c *Client) ModelsWithToken(ctx context.Context, token string) ([]Model, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("minimax access_token 为空")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+modelsPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		return nil, fmt.Errorf("minimax 登录态失效（401）：请打开 MiniMax Code 重新登录后重试")
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("minimax models HTTP %d: %s", resp.StatusCode, truncate(string(body), 160))
 	}
-	return resp, nil
+	return parseModels(body), nil
+}
+
+// accessToken 读取 Client 上显式设置的 token（无则空串）。
+func (c *Client) accessToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.token
+}
+
+// SetAccessToken 显式指定后续请求使用的 access token（号池选号后调用）。
+// 传空串 = 清除覆盖，回落到本地登录态。
+func (c *Client) SetAccessToken(tok string) {
+	c.mu.Lock()
+	c.token = tok
+	c.mu.Unlock()
 }
 
 func truncate(s string, n int) string {

@@ -251,7 +251,12 @@ func (h *Handler) traeModels() []map[string]any {
 	if h.cfg.Trae == nil || h.cfg.TraeCatalog == nil {
 		return nil
 	}
-	models, err := h.cfg.TraeCatalog.Models(h.baseCtx())
+	// 硬超时：/v1/models 是同步端点，Trae 目录拉取一旦变慢会把整个模型列表
+	// 拖死（实测 20s+ 无响应）。CatalogCache 内部虽有 TTL 缓存，但缓存冷时
+	// 首次拉取仍会打上游，这里必须自己兜住最坏情况。
+	ctx, cancel := context.WithTimeout(h.baseCtx(), traeModelsTimeout)
+	defer cancel()
+	models, err := h.cfg.TraeCatalog.Models(ctx)
 	if err != nil || len(models) == 0 {
 		return nil
 	}
@@ -290,3 +295,6 @@ func firstNonEmptyStr(vals ...string) string {
 	}
 	return ""
 }
+
+// traeModelsTimeout Trae 模型目录拉取上限（/v1/models 同步路径兜底）。
+const traeModelsTimeout = 2 * time.Second

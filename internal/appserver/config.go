@@ -257,6 +257,26 @@ type Config struct {
 		} `json:"chat"`
 	} `json:"trae"`
 
+	// Minimax MiniMax Code 模型通道（minimax: 前缀，Anthropic 协议）。
+	// 账号来源：data/minimax_accounts.json（与面板签到/续期共用同一份文件）。
+	Minimax struct {
+		// Enabled 是否启用 minimax: 前缀通道（缺省 true）。
+		Enabled bool `json:"enabled"`
+		// Pool 号池调优参数。
+		Pool struct {
+			// MaxPerAccount 单账号并发上限；0 = 缺省 2（与 MiniMax 官方客户端一致）。
+			MaxPerAccount int `json:"max_per_account"`
+			// CooldownAuth 凭证失效（401/403）退避，如 "10m"；空 = 10m。
+			CooldownAuth string `json:"cooldown_auth"`
+			// CooldownLimit 限流/并发超限退避，如 "20s"；空 = 20s。
+			CooldownLimit string `json:"cooldown_limit"`
+			// BreakerLimit 连续失败多少次熔断；0 = 缺省 3。
+			BreakerLimit int `json:"breaker_limit"`
+			// BreakerCooldown 熔断冷却时长，如 "5m"；空 = 5m。
+			BreakerCooldown string `json:"breaker_cooldown"`
+		} `json:"pool"`
+	} `json:"minimax"`
+
 	// 解析后
 	SoftRateDur            time.Duration `json:"-"`
 	TraeChatFirstEvent     time.Duration `json:"-"`
@@ -791,4 +811,20 @@ func WriteDistDefault(path string) error {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
+}
+
+// durOr 解析时长字符串，空串/非法时返回 fallback（供可选配置项使用）。
+//
+// 与 parseDuration 的区别：这是「可选参数」的宽松解析——用户没写就用默认，
+// 写错了也不该让整个配置加载失败（对比必填项走 time.ParseDuration 直接报错）。
+func durOr(s string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(s)
+	if v == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
 }
