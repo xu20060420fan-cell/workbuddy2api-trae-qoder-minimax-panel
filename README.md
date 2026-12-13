@@ -4,6 +4,8 @@
 
 # WorkBuddy2API Panel
 
+> **官网项目页（青畈小站）**：[WorkBuddy2API 面板说明](https://xspirt.online/portal/resource/workbuddy2api-panel/) ｜ [青畈小站首页](https://xspirt.online)
+
 一个自托管的账号管理面板和 OpenAI 兼容网关。用 Web 面板管理自己的 WorkBuddy、CodeBuddy、Trae、Qoder、MiniMax、豆包和华为云 CodeArts 账号，也可以接入 Google Gemini 官方 API Key。
 
 [下载发行版](https://github.com/xu20060420fan-cell/workbuddy2api-trae-qoder-minimax-panel/releases/latest) · [使用前必读](#使用前必读) · [快速开始](#快速开始) · [调用 API](#调用-api) · [更新日志](CHANGELOG.md) · [支持开发](#支持开发)
